@@ -1,9 +1,10 @@
-"""Run each version's function in its own long-lived worker process.
+"""Run each version's code in its own long-lived worker process.
 
 The main process never imports the code being compared. Each version gets a
 worker (started with the "spawn" method, so it behaves the same on Windows)
-that imports the function once, reports its parameters, and then runs calls
-on request. Because every version lives in its own process:
+that imports the file once and then answers requests: describe a function's
+parameters, describe one of the file's classes, list the file's functions,
+or call a function. Because every version lives in its own process:
 
 - the versions can't share cached modules, even ones imported inside a
   function body, and can't see each other's global state;
@@ -14,10 +15,11 @@ on request. Because every version lives in its own process:
 
 Each call also records what the function printed to stdout and stderr, the
 exception message if it raised, and the state it left its arguments in.
+Arguments may contain recipes (recipes.Build) for objects of the user's own
+classes; the worker builds the real objects from its own version's classes.
 """
 
 import contextlib
-import copy
 import inspect
 import io
 import multiprocessing
@@ -25,9 +27,11 @@ import pickle
 import typing
 from typing import NamedTuple
 
-from loader import LoadError, load_function
+from loader import LoadError, find_function, list_functions, load_module
+from recipes import BuildError, UserCode, describe_signature
 
-# Limit for starting a worker and importing the user's file.
+# Limit for starting a worker and importing the user's file, and for
+# answering requests that don't run the user's function.
 STARTUP_TIMEOUT = 60
 
 
@@ -37,18 +41,23 @@ class Result(NamedTuple):
     outcome: (kind, value), e.g. ("returned", 3) or ("raised", "ValueError").
         Exceptions are recorded by class name, so the "same" exception class
         defined separately in each version still counts as the same.
+        ("build failed", message) means an argument couldn't be built from
+        its recipe, so the function was never called.
     after:   (args, kwargs) as they were once the call finished, so changes
         the function made to its inputs can be compared too.
     stdout, stderr: what the call printed.
     message: str() of the exception, if it raised.
+    before:  (args, kwargs) as they were just before the call.
 
-    Everything but `outcome` is None when the call timed out or crashed.
+    Everything but `outcome` is None when the call timed out, crashed, or
+    its arguments couldn't be built.
     """
     outcome: tuple
     after: tuple = None
     stdout: str = None
     stderr: str = None
     message: str = None
+    before: tuple = None
 
 
 def _exception_message(exc):
@@ -58,9 +67,15 @@ def _exception_message(exc):
         return "<str() of the exception failed>"
 
 
-def call(func, args, kwargs):
-    """Run func on copies of args and kwargs and record what happened."""
-    args, kwargs = copy.deepcopy(args), copy.deepcopy(kwargs)
+def call(func, args, kwargs, user_code=None):
+    """Build the arguments, run func on them and record what happened."""
+    user_code = user_code or UserCode()
+    try:
+        args = user_code.build(tuple(args))
+        kwargs = user_code.build(dict(kwargs))
+    except BuildError as exc:
+        return Result(("build failed", str(exc)))
+    before = (user_code.snapshot(args), user_code.snapshot(kwargs))
     out, err = io.StringIO(), io.StringIO()
     message = None
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -71,7 +86,19 @@ def call(func, args, kwargs):
         except Exception as exc:
             outcome = ("raised", type(exc).__qualname__)
             message = _exception_message(exc)
-    return Result(outcome, (args, kwargs), out.getvalue(), err.getvalue(), message)
+    kind, value = outcome
+    if kind == "returned":
+        value = user_code.snapshot(value)
+    after = (user_code.snapshot(args), user_code.snapshot(kwargs))
+    return Result((kind, value), after, out.getvalue(), err.getvalue(), message, before)
+
+
+def describe_function(func, self_class, user_code):
+    try:
+        hints = typing.get_type_hints(func)
+    except Exception:
+        hints = {}
+    return describe_signature(inspect.signature(func), hints, user_code.encode_hint, self_class)
 
 
 def _pack(value):
@@ -92,62 +119,8 @@ def _unpack(packed):
     return ReprValue(text)
 
 
-def describe_parameters(func):
-    """List func's parameters as plain data that can be sent between processes.
-
-    Each entry is a dict with "name", "kind" ("positional", "keyword" or
-    "var"), "has_default" and "hint" (the type hint pickled to bytes, or None).
-    """
-    try:
-        hints = typing.get_type_hints(func)
-    except Exception:
-        hints = {}
-    params = []
-    for name, param in inspect.signature(func).parameters.items():
-        if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
-            kind = "var"
-        elif param.kind == param.KEYWORD_ONLY:
-            kind = "keyword"
-        else:
-            kind = "positional"
-        hint = None
-        if name in hints:
-            try:
-                hint = pickle.dumps(hints[name])
-            except Exception:
-                hint = pickle.dumps(UnusableHint(repr(hints[name])))
-        params.append({
-            "name": name,
-            "kind": kind,
-            "has_default": param.default is not param.empty,
-            "hint": hint,
-        })
-    return params
-
-
-class UnusableHint:
-    """A type hint that only makes sense inside its own version (e.g. a class
-    defined in the user's code), so inputs can't be generated from it."""
-
-    def __init__(self, text):
-        self.text = text
-
-    def __repr__(self):
-        return self.text
-
-
-def decode_hint(hint):
-    if hint is None:
-        return None
-    try:
-        return pickle.loads(hint)
-    except Exception:
-        return UnusableHint("a type defined in the code being compared")
-
-
 class ReprValue:
-    """Stand-in for a return value that couldn't be sent back from the worker
-    (e.g. an instance of a class defined in the user's code). Compared by repr."""
+    """Stand-in for a value that couldn't be sent back from the worker. Compared by repr."""
 
     def __init__(self, text):
         self.text = text
@@ -159,17 +132,24 @@ class ReprValue:
         return self.text
 
 
-def _worker(conn, version_root, file_path, func_name, tag):
+def _worker(conn, version_root, file_path, tag):
+    user_code = UserCode(version_root)
     try:
-        func = load_function(version_root, file_path, func_name, tag)
-        params = describe_parameters(func)
-    except (LoadError, ValueError, TypeError) as exc:
+        module = load_module(version_root, file_path, tag)
+    except LoadError as exc:
         conn.send(("error", str(exc)))
         return
     except SystemExit as exc:
         conn.send(("error", f"importing {file_path} from {tag} called sys.exit({exc.code!r})"))
         return
-    conn.send(("ready", params))
+    conn.send(("ready", None))
+
+    functions = {}
+
+    def get(name):
+        if name not in functions:
+            functions[name] = find_function(module, name, file_path, tag)
+        return functions[name]
 
     while True:
         try:
@@ -178,10 +158,27 @@ def _worker(conn, version_root, file_path, func_name, tag):
             return
         if request is None:
             return
-        result = call(func, *request)
-        (kind, value), (args, kwargs) = result.outcome, result.after
-        conn.send((kind, _pack(value), _pack(args), _pack(kwargs),
-                   result.stdout, result.stderr, result.message))
+        command, *rest = request
+        try:
+            if command == "call":
+                name, args, kwargs = rest
+                result = call(get(name)[0], args, kwargs, user_code)
+                answer = (result.outcome[0], _pack(result.outcome[1]),
+                          _pack(result.after), _pack(result.before),
+                          result.stdout, result.stderr, result.message)
+            elif command == "describe":
+                func, self_class = get(rest[0])
+                answer = describe_function(func, self_class, user_code)
+            elif command == "describe_class":
+                answer = user_code.describe_class(*rest)
+            elif command == "list":
+                answer = list_functions(module)
+            else:
+                raise ValueError(f"unknown request {command!r}")
+        except (LoadError, LookupError, ValueError, TypeError) as exc:
+            conn.send(("error", str(exc)))
+        else:
+            conn.send(("ok", answer))
 
 
 class LocalRunner:
@@ -190,7 +187,7 @@ class LocalRunner:
 
     def __init__(self, func):
         self.func = func
-        self.parameters = describe_parameters(func)
+        self.parameters = describe_function(func, None, UserCode())
 
     def __call__(self, args, kwargs):
         return call(self.func, args, kwargs)
@@ -201,21 +198,31 @@ def as_runner(obj):
 
 
 class VersionRunner:
-    """Calls `func_name` from one checkout in a separate, killable process.
+    """Runs one version's code in a separate, killable process.
 
-    `parameters` describes the function's parameters (see describe_parameters).
-    Calling the runner with (args, kwargs) returns a Result like `call` does.
+    `func_name` picks the function to compare; it can be None and chosen
+    later with use(). `parameters` describes that function's parameters (see
+    recipes.describe_signature). Calling the runner with (args, kwargs)
+    returns a Result like `call` does.
     """
 
     def __init__(self, version_root, file_path, func_name, tag, timeout):
-        self.target = (str(version_root), file_path, func_name, tag)
+        self.target = (str(version_root), file_path, tag)
+        self.file_path = file_path
         self.tag = tag
         self.timeout = timeout
+        self.func_name = None
         self.parameters = None
         self._ctx = multiprocessing.get_context("spawn")
         self._proc = None
         self._conn = None
         self._start()
+        if func_name is not None:
+            try:
+                self.use(func_name)
+            except BaseException:
+                self.close()
+                raise
 
     def _start(self):
         parent_conn, child_conn = self._ctx.Pipe()
@@ -226,7 +233,7 @@ class VersionRunner:
 
         if not parent_conn.poll(STARTUP_TIMEOUT):
             self._kill()
-            raise LoadError(f"importing {self.target[1]} from {self.tag} "
+            raise LoadError(f"importing {self.file_path} from {self.tag} "
                             f"took longer than {STARTUP_TIMEOUT}s")
         try:
             status, detail = parent_conn.recv()
@@ -235,11 +242,10 @@ class VersionRunner:
             code = proc.exitcode
             self._kill()
             raise LoadError(f"the {self.tag} process exited while importing "
-                            f"{self.target[1]} (exit code {code})") from None
+                            f"{self.file_path} (exit code {code})") from None
         if status == "error":
             self._kill()
             raise LoadError(detail)
-        self.parameters = detail
 
     def _kill(self):
         if self._proc is not None:
@@ -248,23 +254,54 @@ class VersionRunner:
             self._conn.close()
         self._proc = self._conn = None
 
+    def _request(self, *request):
+        """Send a request that doesn't run the user's function; return the answer."""
+        if self._proc is None:
+            self._start()
+        self._conn.send(request)
+        if not self._conn.poll(STARTUP_TIMEOUT):
+            self._kill()
+            raise LoadError(f"the {self.tag} process stopped answering")
+        try:
+            status, answer = self._conn.recv()
+        except EOFError:
+            self._kill()
+            raise LoadError(f"the {self.tag} process exited unexpectedly") from None
+        if status == "error":
+            raise LoadError(answer)
+        return answer
+
+    def use(self, func_name):
+        """Compare `func_name` from now on (it may be "Class.method")."""
+        self.parameters = self._request("describe", func_name)
+        self.func_name = func_name
+
+    def list_functions(self):
+        return self._request("list")
+
+    def describe_class(self, module, qualname):
+        return self._request("describe_class", module, qualname)
+
     def __call__(self, args, kwargs):
         if self._proc is None:
             self._start()
-        self._conn.send((args, kwargs))
+        self._conn.send(("call", self.func_name, args, kwargs))
 
         if not self._conn.poll(self.timeout):
             self._kill()
             return Result(("timed out", self.timeout))
         try:
-            kind, value, args, kwargs, stdout, stderr, message = self._conn.recv()
+            status, answer = self._conn.recv()
         except EOFError:
             self._proc.join()
             code = self._proc.exitcode
             self._kill()
             return Result(("crashed", code))
-        return Result((kind, _unpack(value)), (_unpack(args), _unpack(kwargs)),
-                      stdout, stderr, message)
+        if status == "error":
+            raise LoadError(answer)
+        kind, value, after, before, stdout, stderr, message = answer
+        return Result((kind, _unpack(value)), _unpack(after), stdout, stderr, message,
+                      _unpack(before))
 
     def close(self):
         if self._proc is not None:
