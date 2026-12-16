@@ -14,6 +14,10 @@ share modules or global state, sys.exit() and crashes are reported as
 outcomes, and a call taking longer than --timeout seconds (default 2) is
 stopped and reported as hanging.
 
+What each version prints is compared too (turn off with --ignore-output).
+--compare-messages also compares exception messages, and --float-tol TOL
+lets floats differ by up to TOL.
+
 Exit code: 0 = same behaviour, 1 = difference found, 2 = error.
 """
 
@@ -44,8 +48,22 @@ def parse_args(argv):
         "--timeout", type=float, default=2.0,
         help="seconds one call may take before it counts as hanging (default 2)",
     )
+    parser.add_argument(
+        "--ignore-output", action="store_true",
+        help="don't compare what the versions print (e.g. added debug messages are fine)",
+    )
+    parser.add_argument(
+        "--compare-messages", action="store_true",
+        help="exceptions must have the same message, not just the same type",
+    )
+    parser.add_argument(
+        "--float-tol", type=float, default=None, metavar="TOL",
+        help="count floats as equal when within TOL, e.g. --float-tol 1e-9",
+    )
     parser.add_argument("--keep", action="store_true", help="keep the checked-out versions")
     args = parser.parse_args(argv)
+    if args.float_tol is not None and args.float_tol < 0:
+        parser.error("--float-tol must be 0 or more")
 
     prompts = {
         "repo": "Repo link or path: ",
@@ -86,7 +104,10 @@ def compare_commits(args):
             ask = ask_type if sys.stdin.isatty() else None
             print(f"\nComparing {args.file}:{args.function}")
             same, message = Testing.compare(
-                run1, run2, args.arg_types, ask=ask, max_examples=args.examples
+                run1, run2, args.arg_types, ask=ask, max_examples=args.examples,
+                ignore_output=args.ignore_output,
+                compare_messages=args.compare_messages,
+                float_tol=args.float_tol,
             )
 
     print("\n===========================")

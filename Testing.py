@@ -2,12 +2,14 @@
 
 Hypothesis generates inputs from the function's parameter types, calls both
 versions with the same inputs, and checks they give the same result (or both
-raise the same kind of exception). It also checks whether they leave their
-arguments in the same state; if only that differs (e.g. one version sorts
-a list in place, the other doesn't), the result is still a pass, with a note
-showing an example. Calls go through runner.py, which runs
-each version in its own process. On a mismatch Hypothesis shrinks the input
-to the simplest one it can find that still shows the difference.
+raise the same kind of exception) and print the same output. Optionally,
+exception messages are compared too, and floats only need to be within a
+tolerance. It also checks whether they leave their arguments in the same
+state; if only that differs (e.g. one version sorts a list in place, the
+other doesn't), the result is still a pass, with a note showing an example.
+Calls go through runner.py, which runs each version in its own process. On a
+mismatch Hypothesis shrinks the input to the simplest one it can find that
+still shows the difference.
 """
 
 import math
@@ -87,28 +89,76 @@ def build_strategies(parameters, arg_types=None, ask=None):
     return pos_names, pos_strats, kw_strats
 
 
-def same_value(a, b):
+def _is_number(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def same_value(a, b, float_tol=None):
+    """Compare two values, looking inside lists, tuples and dicts.
+
+    NaN counts as equal to NaN. With `float_tol`, two numbers (at least one
+    of them a float) count as equal when they are within float_tol of each
+    other, either absolutely or relative to their size.
+    """
     if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
         return True
+    if float_tol is not None and _is_number(a) and _is_number(b) \
+            and (isinstance(a, float) or isinstance(b, float)):
+        return math.isclose(a, b, rel_tol=float_tol, abs_tol=float_tol)
+    if type(a) is type(b) and isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(same_value(x, y, float_tol) for x, y in zip(a, b))
+    if type(a) is type(b) and isinstance(a, dict):
+        return a.keys() == b.keys() and all(same_value(a[k], b[k], float_tol) for k in a)
     try:
         return bool(a == b)
     except Exception:
         return repr(a) == repr(b)
 
 
-def same_outcome(o1, o2):
-    return o1[0] == o2[0] and same_value(o1[1], o2[1])
+def same_outcome(o1, o2, float_tol=None):
+    return o1[0] == o2[0] and same_value(o1[1], o2[1], float_tol)
 
 
-def same_inputs_after(after1, after2):
+def same_inputs_after(after1, after2, float_tol=None):
     """Did both versions leave their arguments in the same state?
 
     `after` is None when a call timed out or crashed; there is nothing to
-    compare then. repr is the fallback so e.g. [nan] counts as equal to [nan].
+    compare then.
     """
     if after1 is None or after2 is None:
         return True
-    return same_value(after1, after2) or repr(after1) == repr(after2)
+    return same_value(after1, after2, float_tol) or repr(after1) == repr(after2)
+
+
+def same_printed_output(r1, r2):
+    """Did both calls print the same? Not checked if either timed out or crashed."""
+    if r1.stdout is None or r2.stdout is None:
+        return True
+    return (r1.stdout, r1.stderr) == (r2.stdout, r2.stderr)
+
+
+def _shorten(text, limit=200):
+    text = repr(text)
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def describe_printed_output(r, other):
+    """Describe r's printed output, mentioning only streams that differ from other's."""
+    parts = []
+    if r.stdout != other.stdout:
+        parts.append(f"printed {_shorten(r.stdout)}" if r.stdout else "printed nothing")
+    if r.stderr != other.stderr:
+        parts.append(f"wrote {_shorten(r.stderr)} to stderr" if r.stderr
+                     else "wrote nothing to stderr")
+    return "; ".join(parts)
+
+
+def with_message(result):
+    """The outcome, with the exception message added to the exception name."""
+    kind, value = result.outcome
+    if kind == "raised" and result.message:
+        return (kind, f"{value}: {result.message}")
+    return result.outcome
 
 
 def describe_inputs_after(pos_names, args, kwargs, after):
@@ -123,7 +173,7 @@ def describe_inputs_after(pos_names, args, kwargs, after):
         shown.append((name, old, new_kwargs.get(name)))
     parts = []
     for name, old, new in shown:
-        state = "unchanged" if same_inputs_after(old, new) else "changed"
+        state = "unchanged" if same_value(old, new) or repr(old) == repr(new) else "changed"
         parts.append(f"{name}={new!r} ({state})")
     return "left its arguments as " + ", ".join(parts)
 
@@ -141,13 +191,19 @@ def describe(outcome):
     return f"returned {value!r}"
 
 
-def compare(version1, version2, arg_types=None, ask=None, max_examples=500):
+def compare(version1, version2, arg_types=None, ask=None, max_examples=500,
+            ignore_output=False, compare_messages=False, float_tol=None):
     """Return (equivalent: bool, message: str).
 
     Versions are equivalent when they return the same values (or raise the
-    same exceptions). If they also leave their arguments in a different
-    state, they still count as equivalent, and the message gets a second
-    part starting with "Note:" that shows an example.
+    same exceptions) and print the same output to stdout and stderr. If they
+    also leave their arguments in a different state, they still count as
+    equivalent, and the message gets a second part starting with "Note:"
+    that shows an example.
+
+    ignore_output:    don't compare what the versions print.
+    compare_messages: exceptions must also have the same message.
+    float_tol:        floats within this tolerance count as equal.
 
     Each version is a runner.VersionRunner (the function runs in its own
     process) or a plain function, which is called directly in this process.
@@ -178,24 +234,33 @@ def compare(version1, version2, arg_types=None, ask=None, max_examples=500):
     )
     @given(args=st.tuples(*pos_strats), kwargs=st.fixed_dictionaries(kw_strats))
     def versions_agree(args, kwargs):
-        o1, after1 = run1(args, kwargs)
-        o2, after2 = run2(args, kwargs)
+        r1, r2 = run1(args, kwargs), run2(args, kwargs)
+        o1, o2 = r1.outcome, r2.outcome
+        if compare_messages:
+            o1, o2 = with_message(r1), with_message(r2)
         shown = [f"{n}={v!r}" for n, v in zip(pos_names, args)]
         shown += [f"{n}={v!r}" for n, v in kwargs.items()]
         shown = ", ".join(shown)
-        d1, d2 = describe(o1), describe(o2)
-        inputs_differ = not same_inputs_after(after1, after2)
-        if inputs_differ:
-            a1 = describe_inputs_after(pos_names, args, kwargs, after1)
-            a2 = describe_inputs_after(pos_names, args, kwargs, after2)
 
-        if not same_outcome(o1, o2):
+        outcome_differs = not same_outcome(o1, o2, float_tol)
+        output_differs = not ignore_output and not same_printed_output(r1, r2)
+        inputs_differ = not same_inputs_after(r1.after, r2.after, float_tol)
+        if inputs_differ:
+            a1 = describe_inputs_after(pos_names, args, kwargs, r1.after)
+            a2 = describe_inputs_after(pos_names, args, kwargs, r2.after)
+
+        if outcome_differs or output_differs:
+            d1, d2 = [describe(o1)], [describe(o2)]
+            if output_differs:
+                d1.append(describe_printed_output(r1, r2))
+                d2.append(describe_printed_output(r2, r1))
             if inputs_differ:
-                d1, d2 = f"{d1}; {a1}", f"{d2}; {a2}"
+                d1.append(a1)
+                d2.append(a2)
             raise AssertionError(
                 f"Smallest input found: ({shown})\n"
-                f"  Version1 {d1}\n"
-                f"  Version2 {d2}"
+                f"  Version1 {'; '.join(d1)}\n"
+                f"  Version2 {'; '.join(d2)}"
             )
         if inputs_differ:
             changed_inputs.append((len(shown), shown, a1, a2))
