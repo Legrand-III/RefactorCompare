@@ -14,7 +14,9 @@ or call a function. Because every version lives in its own process:
   worker as ("crashed", exit_code), instead of taking the tool down.
 
 Each call also records what the function printed to stdout and stderr, the
-exception message if it raised, and the state it left its arguments in.
+exception message if it raised, the state it left its arguments in, the
+files it left in its worker's folder, and side effects outside that folder
+that aren't checked (see sideeffects.py).
 Arguments may contain recipes (recipes.Build) for objects of the user's own
 classes; the worker builds the real objects from its own version's classes.
 """
@@ -24,11 +26,15 @@ import inspect
 import io
 import multiprocessing
 import pickle
+import shutil
+import sys
+import tempfile
 import typing
 from typing import NamedTuple
 
 from loader import LoadError, find_function, list_functions, load_module
 from recipes import BuildError, UserCode, describe_signature
+from sideeffects import Watcher, reset_folder, snapshot_folder
 
 # Limit for starting a worker and importing the user's file, and for
 # answering requests that don't run the user's function.
@@ -48,9 +54,13 @@ class Result(NamedTuple):
     stdout, stderr: what the call printed.
     message: str() of the exception, if it raised.
     before:  (args, kwargs) as they were just before the call.
+    files:   {path: description} of the files the call left in its folder
+        (see sideeffects.snapshot_folder).
+    unchecked: side effects outside the folder, e.g. "connected to x:80".
 
     Everything but `outcome` is None when the call timed out, crashed, or
-    its arguments couldn't be built.
+    its arguments couldn't be built; `files` and `unchecked` are also None
+    for calls made in this process (LocalRunner).
     """
     outcome: tuple
     after: tuple = None
@@ -58,6 +68,8 @@ class Result(NamedTuple):
     stderr: str = None
     message: str = None
     before: tuple = None
+    files: dict = None
+    unchecked: list = None
 
 
 def _exception_message(exc):
@@ -67,9 +79,16 @@ def _exception_message(exc):
         return "<str() of the exception failed>"
 
 
-def call(func, args, kwargs, user_code=None):
-    """Build the arguments, run func on them and record what happened."""
+def call(func, args, kwargs, user_code=None, folder=None, watcher=None):
+    """Build the arguments, run func on them and record what happened.
+
+    With `folder`, the call runs there, starting from an empty folder, and
+    the files it leaves are recorded. With `watcher`, side effects outside
+    the folder are noted.
+    """
     user_code = user_code or UserCode()
+    if folder is not None:
+        reset_folder(folder)
     try:
         args = user_code.build(tuple(args))
         kwargs = user_code.build(dict(kwargs))
@@ -78,7 +97,8 @@ def call(func, args, kwargs, user_code=None):
     before = (user_code.snapshot(args), user_code.snapshot(kwargs))
     out, err = io.StringIO(), io.StringIO()
     message = None
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+    watching = watcher.recording() if watcher else contextlib.nullcontext([])
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), watching as notes:
         try:
             outcome = ("returned", func(*args, **kwargs))
         except SystemExit as exc:
@@ -90,7 +110,10 @@ def call(func, args, kwargs, user_code=None):
     if kind == "returned":
         value = user_code.snapshot(value)
     after = (user_code.snapshot(args), user_code.snapshot(kwargs))
-    return Result((kind, value), after, out.getvalue(), err.getvalue(), message, before)
+    files = snapshot_folder(folder) if folder is not None else None
+    unchecked = list(notes) if watcher else None
+    return Result((kind, value), after, out.getvalue(), err.getvalue(), message, before,
+                  files, unchecked)
 
 
 def describe_function(func, self_class, user_code):
@@ -132,8 +155,12 @@ class ReprValue:
         return self.text
 
 
-def _worker(conn, version_root, file_path, tag):
+def _worker(conn, version_root, file_path, tag, folder):
     user_code = UserCode(version_root)
+    sys.dont_write_bytecode = True      # imports mustn't write .pyc files into the checkout
+    reset_folder(folder)                # also the working directory from now on
+    watcher = Watcher(folder)
+    watcher.install()
     try:
         module = load_module(version_root, file_path, tag)
     except LoadError as exc:
@@ -162,10 +189,11 @@ def _worker(conn, version_root, file_path, tag):
         try:
             if command == "call":
                 name, args, kwargs = rest
-                result = call(get(name)[0], args, kwargs, user_code)
+                result = call(get(name)[0], args, kwargs, user_code, folder, watcher)
                 answer = (result.outcome[0], _pack(result.outcome[1]),
                           _pack(result.after), _pack(result.before),
-                          result.stdout, result.stderr, result.message)
+                          result.stdout, result.stderr, result.message,
+                          result.files, result.unchecked)
             elif command == "describe":
                 func, self_class = get(rest[0])
                 answer = describe_function(func, self_class, user_code)
@@ -207,7 +235,9 @@ class VersionRunner:
     """
 
     def __init__(self, version_root, file_path, func_name, tag, timeout):
-        self.target = (str(version_root), file_path, tag)
+        # The worker's own folder: its working directory, emptied before each call.
+        self.folder = tempfile.mkdtemp(prefix=f"refactorcompare_{tag}_")
+        self.target = (str(version_root), file_path, tag, self.folder)
         self.file_path = file_path
         self.tag = tag
         self.timeout = timeout
@@ -216,13 +246,13 @@ class VersionRunner:
         self._ctx = multiprocessing.get_context("spawn")
         self._proc = None
         self._conn = None
-        self._start()
-        if func_name is not None:
-            try:
+        try:
+            self._start()
+            if func_name is not None:
                 self.use(func_name)
-            except BaseException:
-                self.close()
-                raise
+        except BaseException:
+            self.close()                # also removes the folder
+            raise
 
     def _start(self):
         parent_conn, child_conn = self._ctx.Pipe()
@@ -299,9 +329,9 @@ class VersionRunner:
             return Result(("crashed", code))
         if status == "error":
             raise LoadError(answer)
-        kind, value, after, before, stdout, stderr, message = answer
+        kind, value, after, before, stdout, stderr, message, files, unchecked = answer
         return Result((kind, _unpack(value)), _unpack(after), stdout, stderr, message,
-                      _unpack(before))
+                      _unpack(before), files, unchecked)
 
     def close(self):
         if self._proc is not None:
@@ -311,6 +341,7 @@ class VersionRunner:
                 pass
             self._proc.join(1)
             self._kill()
+        shutil.rmtree(self.folder, ignore_errors=True)
 
     def __enter__(self):
         return self

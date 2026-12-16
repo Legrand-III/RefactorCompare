@@ -159,6 +159,61 @@ def describe_printed_output(r, other):
     return "; ".join(parts)
 
 
+def same_files(r1, r2):
+    """Did both calls leave the same files in their folders? Not checked for
+    calls without a folder (timed out, crashed, or run in this process)."""
+    if r1.files is None or r2.files is None:
+        return True
+    if r1.files.keys() != r2.files.keys():
+        return False
+    return all(_file_key(r1.files[p]) == _file_key(r2.files[p]) for p in r1.files)
+
+
+def _file_key(info):
+    return None if info is None else info["digest"]
+
+
+def _show_file(path, info):
+    if info is None:
+        return path
+    if info["text"] is not None:
+        return f"{path} = {_shorten(info['text'])}"
+    return f"{path} = <{info['size']} bytes>"
+
+
+def describe_files(r, other):
+    """Describe r's files, mentioning only those that differ from other's."""
+    parts = []
+    for path in sorted(set(r.files) | set(other.files)):
+        mine, theirs = r.files.get(path, "missing"), other.files.get(path, "missing")
+        if mine == "missing":
+            parts.append(f"did not create {path}")
+        elif theirs == "missing":
+            parts.append(f"created {_show_file(path, mine)}")
+        elif _file_key(mine) != _file_key(theirs):
+            parts.append(f"wrote {_show_file(path, mine)}")
+    return "; ".join(parts)
+
+
+def describe_unchecked(unchecked):
+    """The "Not checked" section, from {"Version1": [notes], "Version2": [notes]}."""
+    def listing(notes, limit=5):
+        shown = "; ".join(notes[:limit])
+        return shown + (f"; and {len(notes) - limit} more" if len(notes) > limit else "")
+
+    notes1, notes2 = unchecked["Version1"], unchecked["Version2"]
+    if not notes1 and not notes2:
+        return ""
+    lines = ["Not checked: these side effects happen outside the function's own "
+             "folder, so they were not compared:"]
+    if notes1 == notes2:
+        lines.append(f"  Both versions: {listing(notes1)}")
+    else:
+        lines.append(f"  Version1: {listing(notes1) or 'nothing'}")
+        lines.append(f"  Version2: {listing(notes2) or 'nothing'}")
+    return "\n".join(lines)
+
+
 def with_message(result):
     """The outcome, with the exception message added to the exception name."""
     kind, value = result.outcome
@@ -201,16 +256,22 @@ def describe(outcome):
 
 def compare(version1, version2, arg_types=None, ask=None, max_examples=500,
             ignore_output=False, compare_messages=False, float_tol=None,
-            user_types=None, strict_args=True):
+            user_types=None, strict_args=True, ignore_files=False):
     """Return (equivalent: bool, message: str).
 
     Versions are equivalent when they return the same values (or raise the
-    same exceptions) and print the same output to stdout and stderr. If they
-    also leave their arguments in a different state, they still count as
-    equivalent, and the message gets a second part starting with "Note:"
-    that shows an example.
+    same exceptions), print the same output to stdout and stderr, and leave
+    the same files in their folders. If they also leave their arguments in a
+    different state, they still count as equivalent, and the message gets a
+    part starting with "Note:" that shows an example. Side effects outside
+    the folders (network, databases, other programs, other files) are listed
+    in a part starting with "Not checked:".
+
+    For a pass, the message's first line is the summary and any further
+    parts follow, separated by blank lines.
 
     ignore_output:    don't compare what the versions print.
+    ignore_files:     don't compare the files the versions leave.
     compare_messages: exceptions must also have the same message.
     float_tol:        floats within this tolerance count as equal.
     user_types:       usertypes.UserTypes for generating the user's own
@@ -243,6 +304,13 @@ def compare(version1, version2, arg_types=None, ask=None, max_examples=500,
     changed_inputs = []
     # Why the last input was skipped because neither version could build it.
     build_errors = []
+    # Side effects outside the folders, over all calls, for the report.
+    unchecked = {"Version1": [], "Version2": []}
+
+    def collect_unchecked(tag, result):
+        for note in result.unchecked or ():
+            if note not in unchecked[tag]:
+                unchecked[tag].append(note)
 
     @settings(
         max_examples=max_examples,
@@ -253,6 +321,8 @@ def compare(version1, version2, arg_types=None, ask=None, max_examples=500,
     @given(args=st.tuples(*pos_strats), kwargs=st.fixed_dictionaries(kw_strats))
     def versions_agree(args, kwargs):
         r1, r2 = run1(args, kwargs), run2(args, kwargs)
+        collect_unchecked("Version1", r1)
+        collect_unchecked("Version2", r2)
         o1, o2 = r1.outcome, r2.outcome
         if o1[0] == o2[0] == "build failed":
             # e.g. the constructor rejected the generated values: not a usable input.
@@ -266,16 +336,20 @@ def compare(version1, version2, arg_types=None, ask=None, max_examples=500,
 
         outcome_differs = not same_outcome(o1, o2, float_tol)
         output_differs = not ignore_output and not same_printed_output(r1, r2)
+        files_differ = not ignore_files and not same_files(r1, r2)
         inputs_differ = not same_inputs_after(r1.after, r2.after, float_tol)
         if inputs_differ:
             a1 = describe_inputs_after(pos_names, r1)
             a2 = describe_inputs_after(pos_names, r2)
 
-        if outcome_differs or output_differs:
+        if outcome_differs or output_differs or files_differ:
             d1, d2 = [describe(o1)], [describe(o2)]
             if output_differs:
                 d1.append(describe_printed_output(r1, r2))
                 d2.append(describe_printed_output(r2, r1))
+            if files_differ:
+                d1.append(describe_files(r1, r2))
+                d2.append(describe_files(r2, r1))
             if inputs_differ:
                 d1.append(a1)
                 d2.append(a2)
@@ -290,7 +364,8 @@ def compare(version1, version2, arg_types=None, ask=None, max_examples=500,
     try:
         versions_agree()
     except AssertionError as exc:
-        return False, str(exc)
+        not_checked = describe_unchecked(unchecked)
+        return False, str(exc) + (f"\n\n{not_checked}" if not_checked else "")
     except (Unsatisfiable, FailedHealthCheck) as exc:
         if not build_errors:
             raise
@@ -299,13 +374,16 @@ def compare(version1, version2, arg_types=None, ask=None, max_examples=500,
             "Register a strategy that makes valid objects in a --strategies file"
         ) from None
 
-    message = f"{max_examples} generated inputs gave the same result in both versions."
+    parts = [f"{max_examples} generated inputs gave the same result in both versions."]
     if changed_inputs:
         _, shown, a1, a2 = min(changed_inputs)
-        message += (
-            "\nNote: the parameters were changed differently, but the code still"
+        parts.append(
+            "Note: the parameters were changed differently, but the code still"
             f" produces the same output. Example input: ({shown})\n"
             f"  Version1 {a1}\n"
             f"  Version2 {a2}"
         )
-    return True, message
+    not_checked = describe_unchecked(unchecked)
+    if not_checked:
+        parts.append(not_checked)
+    return True, "\n\n".join(parts)

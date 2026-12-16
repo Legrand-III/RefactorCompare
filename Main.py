@@ -31,6 +31,11 @@ more care, pass --strategies FILE, a Python file such as:
 
 --all compares every function and method the two versions of FILE share.
 
+Each version runs every call in its own empty working folder, and the files
+a call leaves there are compared (turn off with --ignore-files). Side effects
+elsewhere (network, databases, other programs, files outside that folder)
+really happen and are listed as "not checked"; they are not compared.
+
 Exit code: 0 = same behaviour, 1 = difference found, 2 = error.
 With --all: 1 if any function differs, 2 if none could be compared.
 """
@@ -74,6 +79,10 @@ def parse_args(argv):
     parser.add_argument(
         "--ignore-output", action="store_true",
         help="don't compare what the versions print (e.g. added debug messages are fine)",
+    )
+    parser.add_argument(
+        "--ignore-files", action="store_true",
+        help="don't compare the files the versions create in their working folder",
     )
     parser.add_argument(
         "--compare-messages", action="store_true",
@@ -127,6 +136,7 @@ def compare_options(args):
     return dict(
         max_examples=args.examples,
         ignore_output=args.ignore_output,
+        ignore_files=args.ignore_files,
         compare_messages=args.compare_messages,
         float_tol=args.float_tol,
     )
@@ -134,10 +144,10 @@ def compare_options(args):
 
 def print_verdict(same, message):
     if same:
-        summary, _, note = message.partition("\nNote:")
+        summary, _, rest = message.partition("\n\n")
         print(f"PASS: {summary}\nThe refactor looks functionally the same.")
-        if note:
-            print(f"\nNote:{note}")
+        if rest:
+            print(f"\n{rest}")
     else:
         print(f"FAIL: the versions behave differently.\n{message}")
 
