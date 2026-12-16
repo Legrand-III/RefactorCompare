@@ -28,15 +28,39 @@ STARTUP_TIMEOUT = 60
 def call(func, args, kwargs):
     """Run func and describe what happened, so two runs can be compared.
 
-    Exceptions are recorded by class name, so the "same" exception class
-    defined separately in each version still counts as the same.
+    Returns (outcome, after). `outcome` is (kind, value), e.g.
+    ("returned", 3) or ("raised", "ValueError"). Exceptions are recorded by
+    class name, so the "same" exception class defined separately in each
+    version still counts as the same. `after` is (args, kwargs) as they were
+    once the call finished, so changes the function made to its inputs
+    (e.g. sorting a list in place) can be compared too.
     """
+    args, kwargs = copy.deepcopy(args), copy.deepcopy(kwargs)
     try:
-        return ("returned", func(*copy.deepcopy(args), **copy.deepcopy(kwargs)))
+        outcome = ("returned", func(*args, **kwargs))
     except SystemExit as exc:
-        return ("exited", exc.code)
+        outcome = ("exited", exc.code)
     except Exception as exc:
-        return ("raised", type(exc).__qualname__)
+        outcome = ("raised", type(exc).__qualname__)
+    return outcome, (args, kwargs)
+
+
+def _pack(value):
+    """Pickle value to send to the main process, with its repr as a fallback."""
+    try:
+        return pickle.dumps(value), repr(value)
+    except Exception:
+        return None, repr(value)
+
+
+def _unpack(packed):
+    payload, text = packed
+    if payload is not None:
+        try:
+            return pickle.loads(payload)
+        except Exception:
+            pass
+    return ReprValue(text)
 
 
 def describe_parameters(func):
@@ -125,12 +149,8 @@ def _worker(conn, version_root, file_path, func_name, tag):
             return
         if request is None:
             return
-        outcome = call(func, *request)
-        try:
-            payload = pickle.dumps(outcome)
-        except Exception:
-            payload = None
-        conn.send((payload, outcome[0], repr(outcome[1])))
+        (kind, value), (args, kwargs) = call(func, *request)
+        conn.send((kind, _pack(value), _pack(args), _pack(kwargs)))
 
 
 class LocalRunner:
@@ -153,7 +173,8 @@ class VersionRunner:
     """Calls `func_name` from one checkout in a separate, killable process.
 
     `parameters` describes the function's parameters (see describe_parameters).
-    Calling the runner with (args, kwargs) returns an outcome like `call` does.
+    Calling the runner with (args, kwargs) returns (outcome, after) like
+    `call` does; `after` is None when the call timed out or crashed.
     """
 
     def __init__(self, version_root, file_path, func_name, tag, timeout):
@@ -204,21 +225,15 @@ class VersionRunner:
 
         if not self._conn.poll(self.timeout):
             self._kill()
-            return ("timed out", self.timeout)
+            return ("timed out", self.timeout), None
         try:
-            payload, kind, text = self._conn.recv()
+            kind, value, args, kwargs = self._conn.recv()
         except EOFError:
             self._proc.join()
             code = self._proc.exitcode
             self._kill()
-            return ("crashed", code)
-
-        if payload is not None:
-            try:
-                return pickle.loads(payload)
-            except Exception:
-                pass
-        return (kind, ReprValue(text))
+            return ("crashed", code), None
+        return (kind, _unpack(value)), (_unpack(args), _unpack(kwargs))
 
     def close(self):
         if self._proc is not None:

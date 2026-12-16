@@ -91,7 +91,10 @@ def compare_commits(args):
 
     print("\n===========================")
     if same:
-        print(f"PASS: {message}.\nThe refactor looks functionally the same.")
+        summary, _, note = message.partition("\nNote:")
+        print(f"PASS: {summary}\nThe refactor looks functionally the same.")
+        if note:
+            print(f"\nNote:{note}")
         return 0
     print(f"FAIL: the versions behave differently.\n{message}")
     return 1

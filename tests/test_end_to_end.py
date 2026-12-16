@@ -98,7 +98,7 @@ def test_change_in_same_named_helper_module_is_caught(make_repo):
     main_file = "from helpers import clean\n\ndef tidy(s: str) -> str:\n    return clean(s)\n"
     repo = make_repo(
         {"pkg/text.py": main_file, "pkg/helpers.py": "def clean(s):\n    return s.strip()\n"},
-        {"pkg/helpers.py": "def clean(s):\n    return s.strip(' ')\n"},
+        {"pkg/helpers.py": "def clean(s):\n    return s.strip() + '!'\n"},
     )
     assert run(repo, "pkg/text.py", "tidy") == 1
 
@@ -171,7 +171,7 @@ def test_change_in_helper_imported_inside_function_is_caught(make_repo):
     main_file = "def tidy(s: str) -> str:\n    from helpers import clean\n    return clean(s)\n"
     repo = make_repo(
         {"pkg/text.py": main_file, "pkg/helpers.py": "def clean(s):\n    return s.strip()\n"},
-        {"pkg/helpers.py": "def clean(s):\n    return s.strip(' ')\n"},
+        {"pkg/helpers.py": "def clean(s):\n    return s.strip() + '!'\n"},
     )
     assert run(repo, "pkg/text.py", "tidy") == 1
 
@@ -190,3 +190,17 @@ def test_type_hint_of_user_class_needs_arg(make_repo, capsys):
     repo = make_repo({"calc.py": code}, {})
     assert run(repo, "calc.py", "f") == 2
     assert "--arg b=int" in capsys.readouterr().err
+
+
+def test_change_to_input_mutation_passes_with_a_note(make_repo, capsys):
+    repo = make_repo(
+        {"calc.py": "def biggest(xs: list[int]) -> int:\n"
+                    "    return max(xs, default=0)\n"},
+        {"calc.py": "def biggest(xs: list[int]) -> int:\n"
+                    "    xs.sort()\n    return xs[-1] if xs else 0\n"},
+    )
+    assert run(repo, "calc.py", "biggest") == 0
+    out = capsys.readouterr().out
+    assert "PASS" in out
+    assert "Note: the parameters were changed differently" in out
+    assert "(unchanged)" in out and "(changed)" in out

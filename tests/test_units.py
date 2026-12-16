@@ -71,14 +71,67 @@ def test_compare_different_reports_input():
 
 
 def test_inputs_are_copied_between_versions():
-    """If Version1 mutates its input, Version2 must still see the original."""
-    def pop_one(xs: list[int]) -> int:
-        return len(xs) - (xs.pop() * 0 if xs else 0)
+    """Both versions mutate their input; Version2 must still see the original."""
+    def pop_last(xs: list[int]) -> int:
+        n = len(xs)
+        if xs:
+            xs.pop()
+        return n
 
-    def length(xs: list[int]) -> int:
+    def del_last(xs: list[int]) -> int:
+        n = len(xs)
+        del xs[-1:]
+        return n
+
+    same, _ = Testing.compare(pop_last, del_last, max_examples=50)
+    assert same
+
+
+def test_mutating_an_input_with_same_result_passes_with_a_note():
+    def sorted_copy(xs: list[int]) -> list[int]:
+        return sorted(xs)
+
+    def sorts_in_place(xs: list[int]) -> list[int]:
+        xs.sort()
+        return xs
+
+    same, message = Testing.compare(sorted_copy, sorts_in_place, max_examples=50)
+    assert same
+    assert "Note: the parameters were changed differently, but the code still produces the same output" in message
+    v1, v2 = message.splitlines()[-2:]
+    assert v1.startswith("  Version1 left its arguments as xs=") and v1.endswith("(unchanged)")
+    assert v2.startswith("  Version2 left its arguments as xs=") and v2.endswith("(changed)")
+
+
+def test_no_note_when_arguments_end_up_the_same():
+    same, message = Testing.compare(square_a, square_b, max_examples=50)
+    assert same
+    assert "Note" not in message
+
+
+def test_different_result_still_fails_and_shows_changed_arguments():
+    def total(xs: list[int]) -> int:
+        return sum(xs)
+
+    def total_and_clear(xs: list[int]) -> int:
+        t = sum(xs) + (1 if xs else 0)      # wrong only for non-empty lists
+        xs.clear()
+        return t
+
+    same, message = Testing.compare(total, total_and_clear, max_examples=50)
+    assert not same
+    assert "Version1 returned 0; left its arguments as xs=" in message
+    assert "Version2 returned 1; left its arguments as xs=" in message
+
+
+def test_nan_inside_an_unchanged_input_is_not_a_difference():
+    def first(xs: list[float]) -> int:
         return len(xs)
 
-    same, _ = Testing.compare(pop_one, length, max_examples=50)
+    def second(xs: list[float]) -> int:
+        return len(list(xs))
+
+    same, _ = Testing.compare(first, second, max_examples=200)
     assert same
 
 
@@ -113,9 +166,21 @@ def test_runner_times_out_then_keeps_working(tmp_path):
         "def f(x):\n    while x < 0:\n        pass\n    return x * 2\n"
     )
     with VersionRunner(tmp_path, "m.py", "f", "V", timeout=0.5) as run:
-        assert run((3,), {}) == ("returned", 6)
-        assert run((-1,), {}) == ("timed out", 0.5)
-        assert run((4,), {}) == ("returned", 8)       # a fresh worker took over
+        assert run((3,), {})[0] == ("returned", 6)
+        assert run((-1,), {})[0] == ("timed out", 0.5)
+        assert run((4,), {})[0] == ("returned", 8)       # a fresh worker took over
+
+
+def test_runner_sends_back_mutated_arguments(tmp_path):
+    from runner import VersionRunner
+
+    (tmp_path / "m.py").write_text(
+        "def f(xs, *, tag):\n    xs.append(tag)\n    tag['seen'] = True\n    return None\n"
+    )
+    with VersionRunner(tmp_path, "m.py", "f", "V", timeout=5) as run:
+        outcome, after = run(([1],), {"tag": {}})
+    assert outcome == ("returned", None)
+    assert after == (([1, {"seen": True}],), {"tag": {"seen": True}})
 
 
 def test_runner_reports_exceptions_exits_and_crashes(tmp_path):
@@ -129,10 +194,10 @@ def test_runner_reports_exceptions_exits_and_crashes(tmp_path):
         "    return 1 // (x - 1)\n"
     )
     with VersionRunner(tmp_path, "m.py", "f", "V", timeout=5) as run:
-        assert run((1,), {}) == ("raised", "ZeroDivisionError")
-        assert run((5,), {}) == ("exited", 7)
-        assert run((0,), {}) == ("crashed", 3)
-        assert run((2,), {}) == ("returned", 1)
+        assert run((1,), {})[0] == ("raised", "ZeroDivisionError")
+        assert run((5,), {})[0] == ("exited", 7)
+        assert run((0,), {})[0] == ("crashed", 3)
+        assert run((2,), {})[0] == ("returned", 1)
 
 
 def test_runner_reports_parameters(tmp_path):
