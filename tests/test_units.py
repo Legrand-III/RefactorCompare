@@ -201,7 +201,9 @@ def test_runner_reports_exceptions_exits_and_crashes(tmp_path):
 
 
 def test_runner_reports_parameters(tmp_path):
-    from runner import VersionRunner, decode_hint
+    from runner import VersionRunner
+    from usertypes import UserTypes
+    decode_hint = UserTypes().hint
 
     (tmp_path / "m.py").write_text("def f(a: int, b=2, *rest, c: str):\n    pass\n")
     with VersionRunner(tmp_path, "m.py", "f", "V", timeout=5) as run:

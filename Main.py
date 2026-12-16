@@ -2,6 +2,7 @@
 
 Usage:
     python Main.py REPO COMMIT1 COMMIT2 FILE FUNCTION [--arg NAME=TYPE ...]
+    python Main.py REPO COMMIT1 COMMIT2 FILE --all
 
 Example (this repo's own history, where add() has no type hints):
     python Main.py . a992c23 8afd8d5 Math.py add --arg num1=int --arg num2=int
@@ -18,7 +19,20 @@ What each version prints is compared too (turn off with --ignore-output).
 --compare-messages also compares exception messages, and --float-tol TOL
 lets floats differ by up to TOL.
 
+FUNCTION can be "Class.method", including ordinary instance methods: `self`
+is then built like any argument of that class. Arguments typed with the
+code's own classes are built from the class's constructor, with each
+constructor argument generated from its type hint. For classes that need
+more care, pass --strategies FILE, a Python file such as:
+
+    from hypothesis import strategies as st
+    from shapes import Point
+    st.register_type_strategy(Point, st.builds(Point, x=st.integers(0, 9)))
+
+--all compares every function and method the two versions of FILE share.
+
 Exit code: 0 = same behaviour, 1 = difference found, 2 = error.
+With --all: 1 if any function differs, 2 if none could be compared.
 """
 
 import argparse
@@ -28,6 +42,7 @@ import Testing
 from checkout import GitError, checkout_versions
 from loader import LoadError
 from runner import VersionRunner
+from usertypes import UserTypes, load_strategies_file
 
 
 def parse_args(argv):
@@ -39,6 +54,14 @@ def parse_args(argv):
     parser.add_argument("commit2", nargs="?", help="refactored commit / branch / tag")
     parser.add_argument("file", nargs="?", help="path to the .py file inside the repo")
     parser.add_argument("function", nargs="?", help="function name (Class.method also works)")
+    parser.add_argument(
+        "--all", action="store_true",
+        help="compare every function the two versions of FILE share",
+    )
+    parser.add_argument(
+        "--strategies", metavar="FILE",
+        help="Python file registering Hypothesis strategies for your own classes",
+    )
     parser.add_argument(
         "--arg", action="append", default=[], metavar="NAME=TYPE",
         help="type for a parameter, e.g. --arg x=int --arg items='list[str]'",
@@ -64,6 +87,8 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if args.float_tol is not None and args.float_tol < 0:
         parser.error("--float-tol must be 0 or more")
+    if args.all and args.function:
+        parser.error("give either a FUNCTION or --all, not both")
 
     prompts = {
         "repo": "Repo link or path: ",
@@ -72,6 +97,8 @@ def parse_args(argv):
         "file": "Path to the file, relative to the repo root (e.g. src/Math.py): ",
         "function": "Function name: ",
     }
+    if args.all:
+        del prompts["function"]
     for field, prompt in prompts.items():
         if not getattr(args, field):
             setattr(args, field, input(prompt).strip())
@@ -96,29 +123,94 @@ def ask_type(param_name):
             print(exc)
 
 
-def compare_commits(args):
-    with checkout_versions(args.repo, args.commit1, args.commit2, keep=args.keep) as (v1, v2):
-        # Each version is imported and run in its own worker process.
-        with VersionRunner(v1, args.file, args.function, "Version1", args.timeout) as run1, \
-             VersionRunner(v2, args.file, args.function, "Version2", args.timeout) as run2:
-            ask = ask_type if sys.stdin.isatty() else None
-            print(f"\nComparing {args.file}:{args.function}")
-            same, message = Testing.compare(
-                run1, run2, args.arg_types, ask=ask, max_examples=args.examples,
-                ignore_output=args.ignore_output,
-                compare_messages=args.compare_messages,
-                float_tol=args.float_tol,
-            )
+def compare_options(args):
+    return dict(
+        max_examples=args.examples,
+        ignore_output=args.ignore_output,
+        compare_messages=args.compare_messages,
+        float_tol=args.float_tol,
+    )
 
-    print("\n===========================")
+
+def print_verdict(same, message):
     if same:
         summary, _, note = message.partition("\nNote:")
         print(f"PASS: {summary}\nThe refactor looks functionally the same.")
         if note:
             print(f"\nNote:{note}")
-        return 0
-    print(f"FAIL: the versions behave differently.\n{message}")
-    return 1
+    else:
+        print(f"FAIL: the versions behave differently.\n{message}")
+
+
+def compare_commits(args):
+    with checkout_versions(args.repo, args.commit1, args.commit2, keep=args.keep) as (v1, v2):
+        # Each version is imported and run in its own worker process.
+        function = None if args.all else args.function
+        with VersionRunner(v1, args.file, function, "Version1", args.timeout) as run1, \
+             VersionRunner(v2, args.file, function, "Version2", args.timeout) as run2:
+            # Stand-ins for the code's own classes, described by Version1.
+            user_types = UserTypes(run1.describe_class)
+            if args.strategies:
+                file_dir = (v1 / args.file).parent
+                load_strategies_file(args.strategies, user_types, [file_dir, v1])
+            if args.all:
+                return compare_all(args, run1, run2, user_types)
+
+            ask = ask_type if sys.stdin.isatty() else None
+            print(f"\nComparing {args.file}:{args.function}")
+            same, message = Testing.compare(
+                run1, run2, args.arg_types, ask=ask, user_types=user_types,
+                **compare_options(args),
+            )
+
+    print("\n===========================")
+    print_verdict(same, message)
+    return 0 if same else 1
+
+
+def compare_all(args, run1, run2, user_types):
+    """Compare every function both versions define; print a summary."""
+    names1, names2 = run1.list_functions(), run2.list_functions()
+    shared = [n for n in names1 if n in names2]
+    only1 = [n for n in names1 if n not in names2]
+    only2 = [n for n in names2 if n not in names1]
+    print(f"\nComparing {len(shared)} function(s) in {args.file}")
+
+    results = []
+    for name in shared:
+        print(f"\n--------------- {name} ---------------")
+        try:
+            run1.use(name)
+            run2.use(name)
+            same, message = Testing.compare(
+                run1, run2, args.arg_types, ask=None, user_types=user_types,
+                strict_args=False, **compare_options(args),
+            )
+        except (LoadError, Testing.StrategyError) as exc:
+            print(f"Skipped: {exc}")
+            results.append((name, "SKIPPED", str(exc)))
+            continue
+        print_verdict(same, message)
+        results.append((name, "PASS" if same else "FAIL", message))
+
+    print("\n===========================")
+    for name, verdict, message in results:
+        print(f"{verdict:<8} {name}")
+        if verdict == "FAIL":
+            print("".join(f"         {line}\n" for line in message.splitlines()), end="")
+        elif verdict == "SKIPPED":
+            print(f"         {message}")
+    if only1:
+        print(f"Only in Version1 (not compared): {', '.join(only1)}")
+    if only2:
+        print(f"Only in Version2 (not compared): {', '.join(only2)}")
+
+    verdicts = [v for _, v, _ in results]
+    print(f"\n{verdicts.count('PASS')} passed, {verdicts.count('FAIL')} failed, "
+          f"{verdicts.count('SKIPPED')} skipped")
+    if "FAIL" in verdicts:
+        return 1
+    return 0 if "PASS" in verdicts else 2
 
 
 def main(argv=None):

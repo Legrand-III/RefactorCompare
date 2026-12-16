@@ -185,11 +185,14 @@ def test_global_state_is_not_shared_between_versions(make_repo):
     assert run(repo, "calc.py", "count") == 0
 
 
-def test_type_hint_of_user_class_needs_arg(make_repo, capsys):
-    code = "class Box:\n    pass\n\ndef f(b: Box) -> int:\n    return 1\n"
+def test_user_class_with_untyped_constructor_needs_strategies(make_repo, capsys):
+    code = ("class Box:\n    def __init__(self, size):\n        self.size = size\n\n"
+            "def f(b: Box) -> int:\n    return 1\n")
     repo = make_repo({"calc.py": code}, {})
     assert run(repo, "calc.py", "f") == 2
-    assert "--arg b=int" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "can't build Box: constructor parameter 'size' has no type hint" in err
+    assert "--strategies" in err
 
 
 def test_change_to_input_mutation_passes_with_a_note(make_repo, capsys):
@@ -255,3 +258,252 @@ def test_negative_float_tol_is_rejected(make_repo, capsys):
     with pytest.raises(SystemExit):
         run(repo, "calc.py", "f", "--float-tol", "-1")
     assert "--float-tol must be 0 or more" in capsys.readouterr().err
+
+
+# ---------- the code's own classes ----------
+
+POINT = '''
+from dataclasses import dataclass
+
+@dataclass
+class Point:
+    x: int
+    y: int
+'''
+
+
+def test_dataclass_argument_is_built_from_its_constructor(make_repo, capsys):
+    repo = make_repo(
+        {"shapes.py": POINT + "\ndef norm1(p: Point) -> int:\n    return abs(p.x) + abs(p.y)\n"},
+        {"shapes.py": POINT + "\ndef norm1(p: Point) -> int:\n    return abs(p.x + p.y)\n"},
+    )
+    assert run(repo, "shapes.py", "norm1") == 1
+    out = capsys.readouterr().out
+    assert "p: builds(Point, integers(), integers())" in out
+    assert "Smallest input found: (p=Point(" in out
+
+
+def test_containers_and_optional_of_own_class(make_repo):
+    body = ("from typing import Optional\n\n"
+            "def total(ps: list[Point], extra: Optional[Point]) -> int:\n"
+            "    t = sum(p.x for p in ps)\n"
+            "    return t + (extra.x if extra else 0)\n")
+    refactored = body.replace("    t = sum(p.x for p in ps)\n",
+                              "    t = 0\n    for p in ps:\n        t += p.x\n")
+    repo = make_repo({"shapes.py": POINT + body}, {"shapes.py": POINT + refactored})
+    assert run(repo, "shapes.py", "total") == 0
+
+
+def test_recursive_class(make_repo):
+    node = ("from typing import Optional\n\n"
+            "class Node:\n"
+            "    def __init__(self, value: int, next: Optional['Node'] = None):\n"
+            "        self.value, self.next = value, next\n\n")
+    v1 = node + "def length(n: Node) -> int:\n    return 1 + (length(n.next) if n.next else 0)\n"
+    v2 = node + ("def length(n: Node) -> int:\n    count = 0\n"
+                 "    while n:\n        count += 1\n        n = n.next\n    return count\n")
+    repo = make_repo({"linked.py": v1}, {"linked.py": v2})
+    assert run(repo, "linked.py", "length") == 0
+
+
+def test_enum_argument(make_repo, capsys):
+    colors = "import enum\n\nclass Color(enum.Enum):\n    RED = 1\n    GREEN = 2\n    BLUE = 3\n\n"
+    repo = make_repo(
+        {"paint.py": colors + "def warm(c: Color) -> bool:\n    return c is Color.RED\n"},
+        {"paint.py": colors + "def warm(c: Color) -> bool:\n    return c in (Color.RED, Color.GREEN)\n"},
+    )
+    assert run(repo, "paint.py", "warm") == 1
+    assert "Smallest input found: (c=Color.GREEN)" in capsys.readouterr().out
+
+
+def test_returned_objects_compared_by_attributes(make_repo, capsys):
+    cls = ("class Pair:\n    def __init__(self, a, b):\n        self.a, self.b = a, b\n\n")
+    repo = make_repo(
+        {"pairs.py": cls + "def swap(a: int, b: int) -> Pair:\n    return Pair(b, a)\n"},
+        {"pairs.py": cls + "def swap(a: int, b: int) -> Pair:\n"
+                           "    return Pair(b, a) if a >= 0 else Pair(a, b)\n"},
+    )
+    assert run(repo, "pairs.py", "swap") == 1
+    out = capsys.readouterr().out
+    assert "Smallest input found: (a=-1, b=0)" in out
+    assert "Version1 returned Pair(a=0, b=-1)" in out
+    assert "Version2 returned Pair(a=-1, b=0)" in out
+
+
+def test_returned_objects_with_same_attributes_pass(make_repo):
+    cls = ("class Pair:\n    def __init__(self, a, b):\n        self.a, self.b = a, b\n\n")
+    repo = make_repo(
+        {"pairs.py": cls + "def swap(a: int, b: int) -> Pair:\n    return Pair(b, a)\n"},
+        {"pairs.py": cls + "def swap(a: int, b: int) -> Pair:\n    p = Pair(a, b)\n"
+                           "    p.a, p.b = p.b, p.a\n    return p\n"},
+    )
+    assert run(repo, "pairs.py", "swap") == 0
+
+
+# ---------- instance methods ----------
+
+COUNTER = '''
+class Counter:
+    def __init__(self, start: int):
+        self.count = start
+
+    def add(self, n: int) -> int:
+{body}
+'''
+
+
+def test_instance_method_builds_self(make_repo, capsys):
+    repo = make_repo(
+        {"counter.py": COUNTER.format(body="        self.count += n\n        return self.count")},
+        {"counter.py": COUNTER.format(body="        self.count = self.count + n\n        return self.count")},
+    )
+    assert run(repo, "counter.py", "Counter.add") == 0
+    assert "self: builds(Counter, integers())" in capsys.readouterr().out
+
+
+def test_instance_method_bug_is_caught(make_repo, capsys):
+    repo = make_repo(
+        {"counter.py": COUNTER.format(body="        self.count += n\n        return self.count")},
+        {"counter.py": COUNTER.format(body="        self.count += abs(n)\n        return self.count")},
+    )
+    assert run(repo, "counter.py", "Counter.add") == 1
+    out = capsys.readouterr().out
+    assert "Smallest input found: (self=Counter(0), n=-1)" in out
+    assert "left its arguments as self=Counter(count=-1) (changed)" in out
+
+
+def test_instance_method_that_forgets_to_update_self_gets_a_note(make_repo, capsys):
+    repo = make_repo(
+        {"counter.py": COUNTER.format(body="        self.count += n\n        return self.count")},
+        {"counter.py": COUNTER.format(body="        return self.count + n")},
+    )
+    assert run(repo, "counter.py", "Counter.add") == 0
+    out = capsys.readouterr().out
+    assert "Note: the parameters were changed differently" in out
+
+
+# ---------- --strategies ----------
+
+STRICT_POINT = '''
+class Point:
+    def __init__(self, x: int, y: int):
+        if not (0 <= x < 10 and 0 <= y < 10):
+            raise ValueError("off the board")
+        self.x, self.y = x, y
+
+def on_diagonal(p: Point) -> bool:
+{body}
+'''
+
+
+def strict_point_repo(make_repo):
+    return make_repo(
+        {"board.py": STRICT_POINT.format(body="    return p.x == p.y")},
+        {"board.py": STRICT_POINT.format(body="    return p.x - p.y == 0 and p.x != 9")},
+    )
+
+
+def test_constructor_rejecting_most_inputs_suggests_strategies(make_repo, capsys):
+    assert run(strict_point_repo(make_repo), "board.py", "on_diagonal") == 2
+    err = capsys.readouterr().err
+    assert "most generated inputs could not be built" in err
+    assert "Point(" in err and "ValueError: off the board" in err
+    assert "--strategies" in err
+
+
+def test_strategies_file(make_repo, tmp_path, capsys):
+    strategies = tmp_path / "my_strats.py"
+    strategies.write_text(
+        "from hypothesis import strategies as st\n"
+        "from board import Point\n"
+        "st.register_type_strategy(Point, st.builds(Point, st.integers(0, 9), st.integers(0, 9)))\n"
+    )
+    repo = strict_point_repo(make_repo)
+    assert run(repo, "board.py", "on_diagonal", "--strategies", str(strategies)) == 1
+    out = capsys.readouterr().out
+    assert "Smallest input found: (p=Point(9, 9))" in out
+
+
+def test_strategies_file_with_unknown_class(make_repo, tmp_path, capsys):
+    strategies = tmp_path / "my_strats.py"
+    strategies.write_text("from board import Nope\n")
+    assert run(strict_point_repo(make_repo), "board.py", "on_diagonal",
+               "--strategies", str(strategies)) == 2
+    err = capsys.readouterr().err
+    assert "my_strats.py failed" in err and "Nope" in err
+
+
+# ---------- --all ----------
+
+def test_all_compares_every_shared_function(make_repo, capsys):
+    v1 = ("def same(x: int) -> int:\n    return x * 2\n\n"
+          "def differs(x: int) -> int:\n    return abs(x)\n\n"
+          "def untyped(x):\n    return x\n\n"
+          "def removed(x: int) -> int:\n    return x\n\n"
+          "class Calc:\n    @staticmethod\n    def inc(x: int) -> int:\n        return x + 1\n")
+    v2 = ("def same(x: int) -> int:\n    return x + x\n\n"
+          "def differs(x: int) -> int:\n    return x\n\n"
+          "def untyped(x):\n    return x\n\n"
+          "def added(x: int) -> int:\n    return x\n\n"
+          "class Calc:\n    @staticmethod\n    def inc(x: int) -> int:\n        return 1 + x\n")
+    repo = make_repo({"calc.py": v1}, {"calc.py": v2})
+    assert Main.main([str(repo), "v1", "v2", "calc.py", "--all", *FAST]) == 1
+    out = capsys.readouterr().out
+    summary = out.split("===========================")[-1]
+    assert "PASS     same" in summary
+    assert "FAIL     differs" in summary and "Smallest input found: (x=-1)" in summary
+    assert "SKIPPED  untyped" in summary and "--arg x=int" in summary
+    assert "PASS     Calc.inc" in summary
+    assert "Only in Version1 (not compared): removed" in summary
+    assert "Only in Version2 (not compared): added" in summary
+    assert "2 passed, 1 failed, 1 skipped" in summary
+
+
+def test_all_applies_arg_types_where_they_fit(make_repo, capsys):
+    code = "def a(x):\n    return x\n\ndef b(y: str) -> str:\n    return y\n"
+    repo = make_repo({"calc.py": code}, {"calc.py": code + "\n# refactored\n"})
+    assert Main.main([str(repo), "v1", "v2", "calc.py", "--all", "--arg", "x=int", *FAST]) == 0
+    assert "2 passed, 0 failed, 0 skipped" in capsys.readouterr().out
+
+
+def test_all_with_nothing_comparable_is_an_error(make_repo, capsys):
+    repo = make_repo({"calc.py": "def f(x):\n    return x\n"}, {})
+    assert Main.main([str(repo), "v1", "v2", "calc.py", "--all", *FAST]) == 2
+
+
+def test_all_and_function_together_is_rejected(make_repo, capsys):
+    import pytest
+    repo = make_repo({"calc.py": "def f(x: int): return x\n"}, {})
+    with pytest.raises(SystemExit):
+        Main.main([str(repo), "v1", "v2", "calc.py", "f", "--all"])
+    assert "either a FUNCTION or --all" in capsys.readouterr().err
+
+
+def test_file_named_like_a_standard_library_module(make_repo):
+    """queue.py can't be imported as `queue` (that's the standard library's),
+    so it gets another name; its own class must still work."""
+    code = POINT + "\ndef first(p: Point) -> int:\n    return p.x\n"
+    repo = make_repo({"queue.py": code}, {"queue.py": code + "\n# refactored\n"})
+    assert run(repo, "queue.py", "first") == 0
+
+
+def test_strategies_file_importing_from_a_package(make_repo, tmp_path):
+    strategies = tmp_path / "pkg_strats.py"
+    strategies.write_text(
+        "from hypothesis import strategies as st\n"
+        "from geo.board import Point\n"
+        "st.register_type_strategy(Point, st.builds(Point, st.integers(0, 9), st.integers(0, 9)))\n"
+    )
+    v1 = STRICT_POINT.format(body="    return p.x == p.y")
+    v2 = STRICT_POINT.format(body="    return p.x - p.y == 0")
+    # The compared function takes a geo.board.Point, whose constructor rejects
+    # most integers, so this only passes if the package import in the
+    # strategies file reaches the same class.
+    user = ("from geo.board import Point\n\n"
+            "def check(p: Point) -> bool:\n    from geo.board import on_diagonal\n"
+            "    return on_diagonal(p)\n")
+    repo = make_repo(
+        {"geo/__init__.py": "", "geo/board.py": v1, "use.py": user},
+        {"geo/board.py": v2},
+    )
+    assert run(repo, "use.py", "check", "--strategies", str(strategies)) == 0

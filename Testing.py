@@ -15,13 +15,12 @@ still shows the difference.
 import math
 import typing
 
-from hypothesis import HealthCheck, given, settings, strategies as st
+from hypothesis import HealthCheck, given, reject, settings, strategies as st
+from hypothesis.errors import FailedHealthCheck, Unsatisfiable
 
-from runner import UnusableHint, as_runner, decode_hint
-
-
-class StrategyError(RuntimeError):
-    pass
+from recipes import ObjectSnapshot, UnusableHint
+from runner import as_runner
+from usertypes import StrategyError, UserTypes
 
 
 def parse_type(text):
@@ -34,16 +33,20 @@ def parse_type(text):
         raise StrategyError(f"could not understand type {text!r}: {exc}") from None
 
 
-def build_strategies(parameters, arg_types=None, ask=None):
+def build_strategies(parameters, arg_types=None, ask=None, user_types=None, strict=True):
     """Work out a Hypothesis strategy for every parameter.
 
-    `parameters` comes from runner.describe_parameters. Types come from, in
+    `parameters` comes from recipes.describe_signature. Types come from, in
     order: `arg_types` (user overrides), the function's type hints, or
     `ask(param_name)` if given. Parameters that have a default value and no
-    known type are left out, so the default gets used.
+    known type are left out, so the default gets used. `user_types` turns
+    hints that mention the user's own classes into stand-ins. With
+    strict=False, `arg_types` entries for parameters the function doesn't
+    have are ignored instead of being an error (used by --all).
 
     Returns (positional_names, positional_strategies, keyword_strategies).
     """
+    user_types = user_types or UserTypes()
     arg_types = dict(arg_types or {})
     pos_names, pos_strats, kw_strats = [], [], {}
     missing, unusable = [], []
@@ -51,7 +54,7 @@ def build_strategies(parameters, arg_types=None, ask=None):
         name = param["name"]
         if param["kind"] == "var":
             continue
-        hint = decode_hint(param["hint"])
+        hint = user_types.hint(param["hint"])
         if name in arg_types:
             tp = arg_types.pop(name)
         elif isinstance(hint, UnusableHint):
@@ -84,7 +87,7 @@ def build_strategies(parameters, arg_types=None, ask=None):
             "can't generate inputs from the type hint of " + ", ".join(unusable)
             + ". Pass a built-in type instead, e.g. --arg " + unusable[0].split()[0] + "=int"
         )
-    if arg_types:
+    if arg_types and strict:
         raise StrategyError("--arg given for unknown parameter(s): " + ", ".join(arg_types))
     return pos_names, pos_strats, kw_strats
 
@@ -109,6 +112,9 @@ def same_value(a, b, float_tol=None):
         return len(a) == len(b) and all(same_value(x, y, float_tol) for x, y in zip(a, b))
     if type(a) is type(b) and isinstance(a, dict):
         return a.keys() == b.keys() and all(same_value(a[k], b[k], float_tol) for k in a)
+    if isinstance(a, ObjectSnapshot) and isinstance(b, ObjectSnapshot) \
+            and a.state is not None and b.state is not None:
+        return a.qualname == b.qualname and same_value(a.state, b.state, float_tol)
     try:
         return bool(a == b)
     except Exception:
@@ -161,15 +167,15 @@ def with_message(result):
     return result.outcome
 
 
-def describe_inputs_after(pos_names, args, kwargs, after):
+def describe_inputs_after(pos_names, result):
     """E.g. "left its arguments as xs=[3, 1, 2] (unchanged)"."""
-    if after is None:
+    if result.after is None or result.before is None:
         return ""
-    new_args, new_kwargs = after
+    (old_args, old_kwargs), (new_args, new_kwargs) = result.before, result.after
     shown = []
-    for name, old, new in zip(pos_names, args, new_args):
+    for name, old, new in zip(pos_names, old_args, new_args):
         shown.append((name, old, new))
-    for name, old in kwargs.items():
+    for name, old in old_kwargs.items():
         shown.append((name, old, new_kwargs.get(name)))
     parts = []
     for name, old, new in shown:
@@ -188,11 +194,14 @@ def describe(outcome):
         return f"did not finish within {value:g}s (infinite loop?)"
     if kind == "crashed":
         return f"crashed its process (exit code {value})"
+    if kind == "build failed":
+        return f"could not build its input: {value}"
     return f"returned {value!r}"
 
 
 def compare(version1, version2, arg_types=None, ask=None, max_examples=500,
-            ignore_output=False, compare_messages=False, float_tol=None):
+            ignore_output=False, compare_messages=False, float_tol=None,
+            user_types=None, strict_args=True):
     """Return (equivalent: bool, message: str).
 
     Versions are equivalent when they return the same values (or raise the
@@ -204,12 +213,19 @@ def compare(version1, version2, arg_types=None, ask=None, max_examples=500,
     ignore_output:    don't compare what the versions print.
     compare_messages: exceptions must also have the same message.
     float_tol:        floats within this tolerance count as equal.
+    user_types:       usertypes.UserTypes for generating the user's own
+                      classes; by default one is made that asks version1.
+    strict_args:      False to ignore arg_types for parameters this
+                      function doesn't have.
 
     Each version is a runner.VersionRunner (the function runs in its own
     process) or a plain function, which is called directly in this process.
     """
     run1, run2 = as_runner(version1), as_runner(version2)
-    pos_names, pos_strats, kw_strats = build_strategies(run1.parameters, arg_types, ask)
+    if user_types is None:
+        user_types = UserTypes(getattr(run1, "describe_class", None))
+    pos_names, pos_strats, kw_strats = build_strategies(
+        run1.parameters, arg_types, ask, user_types, strict_args)
 
     sig2_names = [p["name"] for p in run2.parameters]
     if pos_names and sig2_names[: len(pos_names)] != pos_names:
@@ -225,6 +241,8 @@ def compare(version1, version2, arg_types=None, ask=None, max_examples=500,
     # Inputs where the results matched but the arguments were left in a
     # different state. Not a failure; the simplest one is shown as a note.
     changed_inputs = []
+    # Why the last input was skipped because neither version could build it.
+    build_errors = []
 
     @settings(
         max_examples=max_examples,
@@ -236,6 +254,10 @@ def compare(version1, version2, arg_types=None, ask=None, max_examples=500,
     def versions_agree(args, kwargs):
         r1, r2 = run1(args, kwargs), run2(args, kwargs)
         o1, o2 = r1.outcome, r2.outcome
+        if o1[0] == o2[0] == "build failed":
+            # e.g. the constructor rejected the generated values: not a usable input.
+            build_errors[:] = [o1[1]]
+            reject()
         if compare_messages:
             o1, o2 = with_message(r1), with_message(r2)
         shown = [f"{n}={v!r}" for n, v in zip(pos_names, args)]
@@ -246,8 +268,8 @@ def compare(version1, version2, arg_types=None, ask=None, max_examples=500,
         output_differs = not ignore_output and not same_printed_output(r1, r2)
         inputs_differ = not same_inputs_after(r1.after, r2.after, float_tol)
         if inputs_differ:
-            a1 = describe_inputs_after(pos_names, args, kwargs, r1.after)
-            a2 = describe_inputs_after(pos_names, args, kwargs, r2.after)
+            a1 = describe_inputs_after(pos_names, r1)
+            a2 = describe_inputs_after(pos_names, r2)
 
         if outcome_differs or output_differs:
             d1, d2 = [describe(o1)], [describe(o2)]
@@ -269,6 +291,13 @@ def compare(version1, version2, arg_types=None, ask=None, max_examples=500,
         versions_agree()
     except AssertionError as exc:
         return False, str(exc)
+    except (Unsatisfiable, FailedHealthCheck) as exc:
+        if not build_errors:
+            raise
+        raise StrategyError(
+            f"most generated inputs could not be built, e.g. {build_errors[0]}. "
+            "Register a strategy that makes valid objects in a --strategies file"
+        ) from None
 
     message = f"{max_examples} generated inputs gave the same result in both versions."
     if changed_inputs:
