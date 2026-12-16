@@ -178,9 +178,9 @@ def test_runner_sends_back_mutated_arguments(tmp_path):
         "def f(xs, *, tag):\n    xs.append(tag)\n    tag['seen'] = True\n    return None\n"
     )
     with VersionRunner(tmp_path, "m.py", "f", "V", timeout=5) as run:
-        outcome, after = run(([1],), {"tag": {}})
-    assert outcome == ("returned", None)
-    assert after == (([1, {"seen": True}],), {"tag": {"seen": True}})
+        result = run(([1],), {"tag": {}})
+    assert result.outcome == ("returned", None)
+    assert result.after == (([1, {"seen": True}],), {"tag": {"seen": True}})
 
 
 def test_runner_reports_exceptions_exits_and_crashes(tmp_path):
@@ -219,3 +219,168 @@ def test_runner_reports_sys_exit_during_import(tmp_path):
     (tmp_path / "m.py").write_text("import sys\nsys.exit(4)\ndef f(): pass\n")
     with pytest.raises(LoadError, match="sys.exit"):
         VersionRunner(tmp_path, "m.py", "f", "V", timeout=5)
+
+
+
+def test_runner_captures_printed_output_and_exception_message(tmp_path):
+    from runner import VersionRunner
+
+    (tmp_path / "m.py").write_text(
+        "import sys\n"
+        "def f(x):\n"
+        "    print('got', x)\n"
+        "    print('careful', file=sys.stderr)\n"
+        "    if x < 0:\n        raise ValueError(f'negative: {x}')\n"
+        "    return x\n"
+    )
+    with VersionRunner(tmp_path, "m.py", "f", "V", timeout=5) as run:
+        ok = run((2,), {})
+        bad = run((-1,), {})
+    assert (ok.stdout, ok.stderr, ok.message) == ("got 2\n", "careful\n", None)
+    assert bad.outcome == ("raised", "ValueError")
+    assert bad.message == "negative: -1"
+
+
+def test_runner_result_after_timeout_has_no_output(tmp_path):
+    from runner import VersionRunner
+
+    (tmp_path / "m.py").write_text("def f():\n    print('start')\n    while True:\n        pass\n")
+    with VersionRunner(tmp_path, "m.py", "f", "V", timeout=0.3) as run:
+        result = run((), {})
+    assert result.outcome == ("timed out", 0.3)
+    assert result.stdout is None and result.after is None
+
+
+# ---------- printed output ----------
+
+def quiet(x: int) -> int:
+    return x
+
+
+def chatty(x: int) -> int:
+    print("debug:", x)
+    return x
+
+
+def test_different_printed_output_fails():
+    same, message = Testing.compare(quiet, chatty, max_examples=20)
+    assert not same
+    assert "Smallest input found: (x=0)" in message
+    assert "Version1 returned 0; printed nothing" in message
+    assert "Version2 returned 0; printed 'debug: 0\\n'" in message
+
+
+def test_ignore_output_passes():
+    same, _ = Testing.compare(quiet, chatty, max_examples=20, ignore_output=True)
+    assert same
+
+
+def test_same_printed_output_passes():
+    def chatty_too(x: int) -> int:
+        print("debug:", x)
+        return x + 0
+
+    same, _ = Testing.compare(chatty, chatty_too, max_examples=20)
+    assert same
+
+
+def test_stderr_difference_is_reported_separately():
+    import sys
+
+    def warns(x: int) -> int:
+        print("warning", file=sys.stderr)
+        return x
+
+    same, message = Testing.compare(quiet, warns, max_examples=20)
+    assert not same
+    assert "Version1 returned 0; wrote nothing to stderr" in message
+    assert "Version2 returned 0; wrote 'warning\\n' to stderr" in message
+    assert "printed" not in message          # stdout was the same, so not mentioned
+
+
+def test_long_output_is_shortened():
+    def very_chatty(x: int) -> int:
+        print("x" * 1000)
+        return x
+
+    _, message = Testing.compare(quiet, very_chatty, max_examples=5)
+    assert "..." in message
+    assert len(message) < 600
+
+
+# ---------- --compare-messages ----------
+
+def check_v1(x: int) -> int:
+    if x < 0:
+        raise ValueError("x must not be negative")
+    return x
+
+
+def check_v2(x: int) -> int:
+    if x < 0:
+        raise ValueError(f"bad x: {x}")
+    return x
+
+
+def test_exception_messages_ignored_by_default():
+    same, _ = Testing.compare(check_v1, check_v2, max_examples=50)
+    assert same
+
+
+def test_compare_messages_catches_changed_message():
+    same, message = Testing.compare(check_v1, check_v2, max_examples=50, compare_messages=True)
+    assert not same
+    assert "Smallest input found: (x=-1)" in message
+    assert "Version1 raised ValueError: x must not be negative" in message
+    assert "Version2 raised ValueError: bad x: -1" in message
+
+
+def test_compare_messages_still_passes_when_messages_match():
+    def check_v3(x: int) -> int:
+        if x < 0:
+            raise ValueError("x must not be negative")
+        return x + 0
+
+    same, _ = Testing.compare(check_v1, check_v3, max_examples=50, compare_messages=True)
+    assert same
+
+
+# ---------- --float-tol ----------
+
+def test_float_tolerance_in_same_value():
+    assert not Testing.same_value(0.1 + 0.2, 0.3)
+    assert Testing.same_value(0.1 + 0.2, 0.3, float_tol=1e-9)
+    assert not Testing.same_value(0.1, 0.2, float_tol=1e-9)
+    assert Testing.same_value(1, 1.0 + 1e-12, float_tol=1e-9)        # int vs float
+    assert Testing.same_value(1e20, 1e20 + 1e6, float_tol=1e-9)      # relative
+    assert Testing.same_value([0.3, {"k": (0.3,)}], [0.1 + 0.2, {"k": (0.1 + 0.2,)}],
+                              float_tol=1e-9)
+    assert not Testing.same_value([0.3], [0.3, 0.3], float_tol=1e-9)
+    assert not Testing.same_value(float("inf"), float("-inf"), float_tol=1e-9)
+    assert not Testing.same_value(True, 1.0 + 1e-12, float_tol=1e-9)  # bools aren't numbers here
+
+
+def test_nan_inside_containers_counts_as_equal():
+    nan = float("nan")
+    assert Testing.same_value([nan, {"a": nan}], [float("nan"), {"a": float("nan")}])
+
+
+def tenths_each(xs: list[int]) -> float:
+    return sum((x % 1000) * 0.1 for x in xs)
+
+
+def tenths_total(xs: list[int]) -> float:
+    return sum(x % 1000 for x in xs) * 0.1      # same maths, different rounding
+
+
+def test_float_rounding_difference_fails_without_tolerance():
+    same, message = Testing.compare(tenths_each, tenths_total, max_examples=300)
+    assert not same
+    v1, v2 = message.splitlines()[1:]
+    r1, r2 = float(v1.split()[-1]), float(v2.split()[-1])
+    assert r1 != r2 and math.isclose(r1, r2, rel_tol=1e-9)    # only rounding differs
+
+
+def test_float_rounding_difference_passes_with_tolerance():
+    same, _ = Testing.compare(tenths_each, tenths_total, max_examples=300, float_tol=1e-9)
+    assert same

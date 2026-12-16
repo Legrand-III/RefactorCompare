@@ -11,13 +11,19 @@ on request. Because every version lives in its own process:
   as ("timed out", timeout); a fresh worker takes over for the next call;
 - sys.exit() is reported as ("exited", code), and a hard crash of the
   worker as ("crashed", exit_code), instead of taking the tool down.
+
+Each call also records what the function printed to stdout and stderr, the
+exception message if it raised, and the state it left its arguments in.
 """
 
+import contextlib
 import copy
 import inspect
+import io
 import multiprocessing
 import pickle
 import typing
+from typing import NamedTuple
 
 from loader import LoadError, load_function
 
@@ -25,24 +31,47 @@ from loader import LoadError, load_function
 STARTUP_TIMEOUT = 60
 
 
-def call(func, args, kwargs):
-    """Run func and describe what happened, so two runs can be compared.
+class Result(NamedTuple):
+    """Everything recorded about one call.
 
-    Returns (outcome, after). `outcome` is (kind, value), e.g.
-    ("returned", 3) or ("raised", "ValueError"). Exceptions are recorded by
-    class name, so the "same" exception class defined separately in each
-    version still counts as the same. `after` is (args, kwargs) as they were
-    once the call finished, so changes the function made to its inputs
-    (e.g. sorting a list in place) can be compared too.
+    outcome: (kind, value), e.g. ("returned", 3) or ("raised", "ValueError").
+        Exceptions are recorded by class name, so the "same" exception class
+        defined separately in each version still counts as the same.
+    after:   (args, kwargs) as they were once the call finished, so changes
+        the function made to its inputs can be compared too.
+    stdout, stderr: what the call printed.
+    message: str() of the exception, if it raised.
+
+    Everything but `outcome` is None when the call timed out or crashed.
     """
-    args, kwargs = copy.deepcopy(args), copy.deepcopy(kwargs)
+    outcome: tuple
+    after: tuple = None
+    stdout: str = None
+    stderr: str = None
+    message: str = None
+
+
+def _exception_message(exc):
     try:
-        outcome = ("returned", func(*args, **kwargs))
-    except SystemExit as exc:
-        outcome = ("exited", exc.code)
-    except Exception as exc:
-        outcome = ("raised", type(exc).__qualname__)
-    return outcome, (args, kwargs)
+        return str(exc)
+    except Exception:
+        return "<str() of the exception failed>"
+
+
+def call(func, args, kwargs):
+    """Run func on copies of args and kwargs and record what happened."""
+    args, kwargs = copy.deepcopy(args), copy.deepcopy(kwargs)
+    out, err = io.StringIO(), io.StringIO()
+    message = None
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            outcome = ("returned", func(*args, **kwargs))
+        except SystemExit as exc:
+            outcome = ("exited", exc.code)
+        except Exception as exc:
+            outcome = ("raised", type(exc).__qualname__)
+            message = _exception_message(exc)
+    return Result(outcome, (args, kwargs), out.getvalue(), err.getvalue(), message)
 
 
 def _pack(value):
@@ -149,8 +178,10 @@ def _worker(conn, version_root, file_path, func_name, tag):
             return
         if request is None:
             return
-        (kind, value), (args, kwargs) = call(func, *request)
-        conn.send((kind, _pack(value), _pack(args), _pack(kwargs)))
+        result = call(func, *request)
+        (kind, value), (args, kwargs) = result.outcome, result.after
+        conn.send((kind, _pack(value), _pack(args), _pack(kwargs),
+                   result.stdout, result.stderr, result.message))
 
 
 class LocalRunner:
@@ -173,8 +204,7 @@ class VersionRunner:
     """Calls `func_name` from one checkout in a separate, killable process.
 
     `parameters` describes the function's parameters (see describe_parameters).
-    Calling the runner with (args, kwargs) returns (outcome, after) like
-    `call` does; `after` is None when the call timed out or crashed.
+    Calling the runner with (args, kwargs) returns a Result like `call` does.
     """
 
     def __init__(self, version_root, file_path, func_name, tag, timeout):
@@ -225,15 +255,16 @@ class VersionRunner:
 
         if not self._conn.poll(self.timeout):
             self._kill()
-            return ("timed out", self.timeout), None
+            return Result(("timed out", self.timeout))
         try:
-            kind, value, args, kwargs = self._conn.recv()
+            kind, value, args, kwargs, stdout, stderr, message = self._conn.recv()
         except EOFError:
             self._proc.join()
             code = self._proc.exitcode
             self._kill()
-            return ("crashed", code), None
-        return (kind, _unpack(value)), (_unpack(args), _unpack(kwargs))
+            return Result(("crashed", code))
+        return Result((kind, _unpack(value)), (_unpack(args), _unpack(kwargs)),
+                      stdout, stderr, message)
 
     def close(self):
         if self._proc is not None:

@@ -204,3 +204,54 @@ def test_change_to_input_mutation_passes_with_a_note(make_repo, capsys):
     assert "PASS" in out
     assert "Note: the parameters were changed differently" in out
     assert "(unchanged)" in out and "(changed)" in out
+
+
+
+# ---------- printed output, exception messages, float tolerance ----------
+
+def test_added_print_fails_unless_ignore_output(make_repo, capsys):
+    repo = make_repo(
+        {"calc.py": "def double(x: int) -> int:\n    return x * 2\n"},
+        {"calc.py": "def double(x: int) -> int:\n    print('doubling', x)\n    return x + x\n"},
+    )
+    assert run(repo, "calc.py", "double") == 1
+    out = capsys.readouterr().out
+    assert "Version1 returned 0; printed nothing" in out
+    assert "Version2 returned 0; printed 'doubling 0\\n'" in out
+    # The tool's own output isn't swallowed by the capturing.
+    assert "Comparing calc.py:double" in out
+
+    assert run(repo, "calc.py", "double", "--ignore-output") == 0
+
+
+def test_compare_messages_flag(make_repo, capsys):
+    repo = make_repo(
+        {"calc.py": "def root(x: int) -> float:\n"
+                    "    if x < 0:\n        raise ValueError('negative')\n    return x ** 0.5\n"},
+        {"calc.py": "def root(x: int) -> float:\n"
+                    "    if x < 0:\n        raise ValueError(f'{x} is negative')\n    return x ** 0.5\n"},
+    )
+    assert run(repo, "calc.py", "root") == 0
+    assert run(repo, "calc.py", "root", "--compare-messages") == 1
+    out = capsys.readouterr().out
+    assert "Version1 raised ValueError: negative" in out
+    assert "Version2 raised ValueError: -1 is negative" in out
+
+
+def test_float_tol_flag(make_repo, capsys):
+    repo = make_repo(
+        {"calc.py": "def tenths(xs: list[int]) -> float:\n"
+                    "    return sum((x % 1000) * 0.1 for x in xs)\n"},
+        {"calc.py": "def tenths(xs: list[int]) -> float:\n"
+                    "    return sum(x % 1000 for x in xs) * 0.1\n"},
+    )
+    assert run(repo, "calc.py", "tenths", "--examples", "300") == 1
+    assert run(repo, "calc.py", "tenths", "--examples", "300", "--float-tol", "1e-9") == 0
+
+
+def test_negative_float_tol_is_rejected(make_repo, capsys):
+    import pytest
+    repo = make_repo({"calc.py": "def f(x: int): return x\n"}, {})
+    with pytest.raises(SystemExit):
+        run(repo, "calc.py", "f", "--float-tol", "-1")
+    assert "--float-tol must be 0 or more" in capsys.readouterr().err
