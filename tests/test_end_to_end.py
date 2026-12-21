@@ -507,3 +507,105 @@ def test_strategies_file_importing_from_a_package(make_repo, tmp_path):
         {"geo/board.py": v2},
     )
     assert run(repo, "use.py", "check", "--strategies", str(strategies)) == 0
+
+
+# ---------- side effects: files, network, databases ----------
+
+def test_different_file_contents_are_caught(make_repo, capsys):
+    v1 = ("def save(n: int) -> None:\n"
+          "    with open('out.txt', 'w') as f:\n        f.write(str(n))\n")
+    v2 = ("def save(n: int) -> None:\n"
+          "    with open('out.txt', 'w') as f:\n        f.write(str(abs(n)))\n")
+    repo = make_repo({"io_code.py": v1}, {"io_code.py": v2})
+    assert run(repo, "io_code.py", "save") == 1
+    out = capsys.readouterr().out
+    assert "Smallest input found: (n=-1)" in out
+    assert "Version1 returned None; wrote out.txt = '-1'" in out
+    assert "Version2 returned None; wrote out.txt = '1'" in out
+
+
+def test_file_created_by_only_one_version_is_caught(make_repo, capsys):
+    v1 = "def log(n: int) -> int:\n    return n\n"
+    v2 = ("import os\n\ndef log(n: int) -> int:\n"
+          "    os.makedirs('logs', exist_ok=True)\n"
+          "    with open('logs/calls.log', 'a') as f:\n        f.write('called\\n')\n"
+          "    return n\n")
+    repo = make_repo({"io_code.py": v1}, {"io_code.py": v2})
+    assert run(repo, "io_code.py", "log") == 1
+    out = capsys.readouterr().out
+    assert "Version1 returned 0; did not create logs/calls.log" in out
+    assert "Version2 returned 0; created logs/calls.log = 'called\\n'" in out
+    assert run(repo, "io_code.py", "log", "--ignore-files") == 0
+
+
+def test_each_call_starts_in_an_empty_folder(make_repo):
+    """Appending to a file must not pile up across calls, or results would
+    depend on which inputs Hypothesis happened to try before."""
+    code = ("def count_lines(n: int) -> int:\n"
+            "    with open('data.txt', 'a') as f:\n        f.write('x\\n')\n"
+            "    with open('data.txt') as f:\n        return len(f.readlines())\n")
+    repo = make_repo({"io_code.py": code}, {"io_code.py": code + "\n# refactored\n"})
+    assert run(repo, "io_code.py", "count_lines") == 0
+
+
+def test_same_files_pass(make_repo):
+    v1 = ("def save(xs: list[int]) -> None:\n"
+          "    with open('out.txt', 'w') as f:\n        f.write(','.join(map(str, xs)))\n")
+    v2 = ("def save(xs: list[int]) -> None:\n"
+          "    text = ''\n    for i, x in enumerate(xs):\n"
+          "        text += (',' if i else '') + str(x)\n"
+          "    with open('out.txt', 'w') as f:\n        f.write(text)\n")
+    repo = make_repo({"io_code.py": v1}, {"io_code.py": v2})
+    assert run(repo, "io_code.py", "save") == 0
+
+
+def test_network_access_is_reported_not_checked(make_repo, capsys):
+    code = ("import socket\n\ndef ping(n: int) -> int:\n"
+            "    s = socket.socket()\n    s.settimeout(0.01)\n"
+            "    try:\n        s.connect(('127.0.0.1', 9))\n"
+            "    except OSError:\n        pass\n"
+            "    finally:\n        s.close()\n    return n\n")
+    repo = make_repo({"net.py": code}, {"net.py": code + "\n# refactored\n"})
+    assert run(repo, "net.py", "ping") == 0
+    out = capsys.readouterr().out
+    assert "Not checked" in out
+    assert "connected to 127.0.0.1:9" in out
+
+
+def test_database_access_is_reported_not_checked(make_repo, capsys, tmp_path):
+    db = tmp_path / "shop.db"
+    code = (f"import sqlite3\n\ndef stock(n: int) -> int:\n"
+            f"    con = sqlite3.connect({str(db)!r})\n    con.close()\n    return n\n")
+    repo = make_repo({"db.py": code}, {"db.py": code + "\n# refactored\n"})
+    assert run(repo, "db.py", "stock") == 0
+    out = capsys.readouterr().out
+    assert "Not checked" in out
+    assert f"opened SQLite database {db}" in out
+
+
+def test_writing_outside_its_folder_is_reported_not_checked(make_repo, capsys, tmp_path):
+    target = tmp_path / "elsewhere.txt"
+    code = (f"def save(n: int) -> None:\n"
+            f"    with open({str(target)!r}, 'w') as f:\n        f.write(str(n))\n")
+    repo = make_repo({"io_code.py": code}, {"io_code.py": code + "\n# refactored\n"})
+    assert run(repo, "io_code.py", "save") == 0
+    out = capsys.readouterr().out
+    assert "Not checked" in out
+    assert f"wrote to {target}" in out
+
+
+def test_running_a_program_is_reported_not_checked(make_repo, capsys):
+    code = ("import subprocess\n\ndef run_it(n: int) -> int:\n"
+            "    subprocess.run(['true'])\n    return n\n")
+    repo = make_repo({"proc.py": code}, {"proc.py": code + "\n# refactored\n"})
+    assert run(repo, "proc.py", "run_it") == 0
+    out = capsys.readouterr().out
+    assert "Not checked" in out
+    assert "ran a program: ['true']" in out
+
+
+def test_no_side_effects_means_no_not_checked_section(make_repo, capsys):
+    code = "def f(x: int) -> int:\n    return x\n"
+    repo = make_repo({"calc.py": code}, {"calc.py": code + "\n# refactored\n"})
+    assert run(repo, "calc.py", "f") == 0
+    assert "Not checked" not in capsys.readouterr().out
